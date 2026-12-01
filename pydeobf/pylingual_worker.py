@@ -48,6 +48,57 @@ def _patch_xdis_312_probe():
     xdis.load.load_module_from_file_object = patched
 
 
+def _patch_pylingual_annotation_padding():
+    from pylingual.editable_bytecode.EditableBytecode import EditableBytecode
+
+    inline_annotations = getattr(EditableBytecode, "inline_annotate_functions", None)
+    if inline_annotations is None:
+        return
+
+    def patched(bytecode):
+        if bytecode.codeobj.co_name == "<module>":
+            instructions = bytecode.instructions
+            start = next((i for i, inst in enumerate(instructions) if inst.opname != "NOP"), 0)
+            prologue = instructions[start:start + 3]
+            # PyLingual looks for the module's annotation helper at instruction zero.
+            if (start and [inst.opname for inst in prologue] == ["LOAD_CONST", "MAKE_FUNCTION", "STORE_NAME"]
+                    and getattr(prologue[0].argval, "co_name", None) == "__annotate__"
+                    and prologue[2].argval == "__annotate__"):
+                bytecode.remove_instructions(set(instructions[:start]))
+        return inline_annotations(bytecode)
+
+    EditableBytecode.inline_annotate_functions = patched
+
+
+def _patch_pylingual_pyarmor_cleanup():
+    from pylingual.decompiler import Decompiler
+
+    preprocess = Decompiler.preprocess_bytecode
+
+    def patched(decompiler):
+        for code in decompiler.pyc.iter_bytecodes():
+            if code.version != (3, 15) or not any(
+                isinstance(value, str) and value.startswith("__pyarmor_enter_")
+                for value in code.codeobj.co_consts
+            ):
+                continue
+            code.remove_instructions({inst for inst in code if inst.opname == "NOP"})
+            # PyArmor shares a return epilogue across branches. Inline the
+            # return at its jumps so PyLingual can reconstruct each branch.
+            for inst in code:
+                if inst.opname not in ("JUMP_FORWARD", "JUMP_BACKWARD_NO_INTERRUPT"):
+                    continue
+                target = inst.target
+                if target.opname == "RETURN_VALUE" and inst.real_size == target.real_size:
+                    for field in ("opname", "opcode", "optype", "arg", "argval", "argrepr", "has_arg"):
+                        setattr(inst, field, getattr(target, field))
+            code.remove_unreachable_instructions()
+            code.remove_useless_jumps()
+        return preprocess(decompiler)
+
+    Decompiler.preprocess_bytecode = patched
+
+
 def _redis_reachable(host, port):
     import redis
     try:
@@ -73,6 +124,8 @@ def main():
     from pydeobf.bytecode import patch_xdis_lenient
     patch_xdis_lenient()
     from pylingual.decompiler import decompile
+    _patch_pylingual_annotation_padding()
+    _patch_pylingual_pyarmor_cleanup()
 
     out = Path(a.out)
     redis_host, redis_port = None, 6379

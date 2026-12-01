@@ -467,12 +467,12 @@ class _Transcoder:
         new_code = bytearray(code_node.value)
         if obf:
             self._decrypt_co_code(new_code, extra, consts)
-            _strip_markers(new_code, self.version, consts if isinstance(consts, tuple) else ())
+            removed_exits = _strip_markers(new_code, self.version, consts if isinstance(consts, tuple) else ())
             # drop PyArmor's now-dead synthetic exception handlers (3.11+)
             if self.version >= (3, 11) and tail_nodes:
                 et = tail_nodes[-1]
                 if isinstance(et.value, (bytes, bytearray)):
-                    new_et = _filter_exc_table(bytes(new_code), self.version, bytes(et.value))
+                    new_et = _filter_exc_table(bytes(new_code), self.version, bytes(et.value), removed_exits)
                     if new_et is not None:
                         hdr = et.raw[0:1] + struct.pack("<I", len(new_et))  # type byte + new u32 len
                         et.dirty = True
@@ -536,9 +536,9 @@ class _Transcoder:
         code[decrypt_begin:decrypt_begin + decrypt_length] = dec
         if copy_prologue:
             code[0:decrypt_begin] = code[decrypt_length:decrypt_length + decrypt_begin]
-            nop = {(3, 13): 30, (3, 14): 27}.get(self.version, 9)
+            nop = bc.opcode_module(self.version).opmap["NOP"]
             for i in range(decrypt_begin):
-                code[decrypt_length + i] = nop
+                code[decrypt_length + i] = 0 if i % 2 else nop
 
     def _emit(self, n: _Node) -> bytes:
         if not n.dirty:
@@ -638,7 +638,6 @@ def unpack(source, runtime_path=None, mix_str=True, runtime_dir=None) -> Unpacke
     return Unpacked(module.version, std, pyc, key, module.bcc_segments, meta.get("runtime_pkg"))
 
 
-_NOP_OP = {(3, 13): 30, (3, 14): 27}  # NOP is 9 for <= 3.12
 # opcodes used inside PyArmor marker groups; a group may only contain these
 _MARKER_SAFE = {
     "LOAD_CONST", "LOAD_SMALL_INT", "PUSH_NULL", "BUILD_TUPLE", "CALL_FUNCTION_EX", "CALL_FUNCTION",
@@ -688,20 +687,20 @@ def _decode_cells(code: bytes, opc, version):
 def _strip_markers(code: bytearray, version, consts):
     """NOP out PyArmor's __pyarmor_enter/leave/exit/assert__ marker instruction
     groups.  Size-preserving (each group is stack-neutral), so jump targets and
-    the exception table stay valid; the real logic is untouched."""
+    the exception table stay valid. Return the offsets of removed exit calls."""
     opc = bc.opcode_module(version)
-    nop = _NOP_OP.get(tuple(version[:2]), 9)
+    nop = opc.opmap["NOP"]
     try:
         cells = _decode_cells(bytes(code), opc, version)
     except Exception:
-        return
-    load_const = opc.opmap.get("LOAD_CONST", -1)
+        return set()
 
     def is_marker(cell):
         start, end, name, arg = cell
         return (name == "LOAD_CONST" and arg is not None and 0 <= arg < len(consts)
                 and isinstance(consts[arg], str) and consts[arg].startswith("__pyarmor_"))
 
+    removed_exits = set()
     k = 0
     while k < len(cells):
         if not is_marker(cells[k]):
@@ -720,26 +719,21 @@ def _strip_markers(code: bytearray, version, consts):
                 break
             j += 1
         if ok:
+            if consts[cells[k][3]].startswith("__pyarmor_exit"):
+                removed_exits.add(cells[k][0])
             for (start, end, _n, _a) in group:
-                code[start] = nop
-                for p in range(start + 1, end):
-                    code[p] = 0
+                code[start:end] = bytes((nop, 0)) * ((end - start) // 2)
             k = j + 1
         else:
             k += 1
+    return removed_exits
 
 
 # ------------------------------- exception-table surgery (3.11+) -----------
 # After NOP-ing the enter/exit markers, PyArmor's synthetic catch-all handler
 # (which re-encrypts co_code at runtime) is dead but still referenced by
 # co_exceptiontable, so decompilers wrap every function in try/finally.  We drop
-# ONLY the entries whose handler is pure exception plumbing (no real user code),
-# leaving genuine try/except intact.
-
-_PLUMBING = {
-    "PUSH_EXC_INFO", "RERAISE", "COPY", "POP_EXCEPT", "POP_TOP", "NOP", "RESUME",
-    "LOAD_CONST", "LOAD_COMMON_CONSTANT", "RETURN_VALUE", "RETURN_CONST", "SWAP",
-}
+# the entries that lead to a stripped exit call and its own cleanup handler.
 
 
 def _exc_varint_decode(data, pos):
@@ -785,10 +779,10 @@ def _encode_exc_table(entries):
     return bytes(out)
 
 
-def _filter_exc_table(code: bytes, version, table_bytes: bytes):
+def _filter_exc_table(code: bytes, version, table_bytes: bytes, removed_exits):
     """Return a new exception table with PyArmor's synthetic plumbing handlers
     removed, or None if nothing changed."""
-    if not table_bytes:
+    if not table_bytes or not removed_exits:
         return None
     opc = bc.opcode_module(version)
     try:
@@ -796,25 +790,18 @@ def _filter_exc_table(code: bytes, version, table_bytes: bytes):
         entries = _parse_exc_words(table_bytes)
     except Exception:
         return None
-    by_off = {c[0]: c[2] for c in cells}        # offset -> opname
-    offs = sorted(by_off)
+    handlers = {start // 2 for start, end, name, _ in cells
+                if name == "PUSH_EXC_INFO" and end in removed_exits}
+    by_offset = {cell[0]: i for i, cell in enumerate(cells)}
 
-    def handler_is_plumbing(target_byte):
-        # scan from the handler target until RERAISE (handler end)
-        i = 0
-        while i < len(offs) and offs[i] < target_byte:
-            i += 1
-        seen_real = False
-        while i < len(offs):
-            name = by_off[offs[i]]
-            if name == "RERAISE":
-                return not seen_real
-            if name not in _PLUMBING:
-                seen_real = True
-            i += 1
-        return not seen_real
+    def is_exit_cleanup(start, length, target):
+        if start not in handlers or start + length != target:
+            return False
+        pos = by_offset.get(target * 2, len(cells))
+        return [cell[2] for cell in cells[pos:pos + 3]] == ["COPY", "POP_EXCEPT", "RERAISE"]
 
-    kept = [e for e in entries if not handler_is_plumbing(e[2] * 2)]
+    kept = [(start, length, target, dl) for start, length, target, dl in entries
+            if target not in handlers and not is_exit_cleanup(start, length, target)]
     if len(kept) == len(entries):
         return None
     return _encode_exc_table(kept)
