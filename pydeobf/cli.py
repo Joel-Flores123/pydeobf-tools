@@ -28,12 +28,16 @@ def _pyarmor7_key(s):
         raise argparse.ArgumentTypeError(str(e))
 
 
+OUT_PREFIX = "deobfuscated_"
+
+
 def _inputs(paths):
     for p in paths:
         p = Path(p)
         if p.is_dir():
             for q in sorted(p.rglob("*")):
-                if q.suffix in (".py", ".pyc", ".pyw") and q.is_file() and ".deobf" not in q.parts[-2]:
+                if q.suffix in (".py", ".pyc", ".pyw") and q.is_file() \
+                        and not any(x.startswith(OUT_PREFIX) for x in q.relative_to(p).parts[:-1]):
                     yield q
         else:
             yield p
@@ -43,7 +47,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="pydeobf", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("inputs", nargs="+", help=".py / .pyc files or directories")
-    ap.add_argument("-o", "--out", help="output directory (default: <input>.deobf/; per-file subdirs for many inputs)")
+    ap.add_argument("-o", "--out", help="output directory (default: deobfuscated_<input> next to the input; per-file subdirs for many inputs)")
     ap.add_argument("--py-version", type=_version, help="Python version hint for header-less marshal blobs, e.g. 3.9")
     ap.add_argument("--no-pylingual", action="store_true", help="never call PyLingual")
     ap.add_argument("--decompile-all", action="store_true", help="also decompile intermediate (non-final) layers")
@@ -95,9 +99,9 @@ def main(argv=None):
             if name in used:
                 name = f"{f.parent.name}_{f.name}"
             used.add(name)
-            outdir = Path(a.out) if len(files) == 1 else Path(a.out) / (name + ".deobf")
+            outdir = Path(a.out) if len(files) == 1 else Path(a.out) / (OUT_PREFIX + name)
         else:
-            outdir = f.with_name(f.name + ".deobf")
+            outdir = f.with_name(OUT_PREFIX + f.name)
         eng = Engine(opts)
         eng.workdir = outdir
         try:
@@ -109,6 +113,15 @@ def main(argv=None):
             continue
         print(eng.render(report))
         print(f"[pydeobf] results in {outdir}/ (final.py, report.txt, layers/)")
+        fails = report.get("decompile_failures") or []
+        for fl in fails:
+            print(f"[pydeobf] {f}: DECOMPILATION FAILED for layer {fl['layer']}: {fl['reason']}\n"
+                  f"          see {outdir}/layers/ for the .pyc and disassembly (.das.txt)", file=sys.stderr)
+        if not (outdir / "final.py").exists():
+            print(f"[pydeobf] {f}: no final.py was produced (no source could be recovered)", file=sys.stderr)
+            fails = fails or [None]
+        if fails:
+            rc = 1
     return rc
 
 

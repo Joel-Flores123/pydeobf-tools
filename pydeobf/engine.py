@@ -821,6 +821,24 @@ class Engine:
         (outdir / "report.txt").write_text(self.render(report))
         return report
 
+    def decompile_failures(self):
+        """Leaf bytecode layers that did not come back as usable source: [{layer, reason}]."""
+        out = []
+        for l in self.leaves():
+            if l.kind != "code":
+                continue
+            di = l.decompile_info or {}
+            if l.opaque:
+                reason = "bytecode is still encrypted (PyArmor <= 7); only a skeleton of names and constants was written"
+            elif not l.decompiled:
+                reason = _last_line(di.get("error") or "decompilation was not attempted")[:300]
+            elif di.get("ok") and (di.get("success_rate") is not None and di["success_rate"] < 0.5):
+                reason = f"output is unreliable (equivalence {di['success_rate']:.0%}); use the disassembly instead"
+            else:
+                continue
+            out.append({"layer": l.index, "reason": reason})
+        return out
+
     def report(self):
         events = []
         for l in self.layers:
@@ -831,6 +849,7 @@ class Engine:
             "input": str(self.input_path),
             "layers": [l.summary() for l in self.layers],
             "detected_obfuscators": sorted({d for l in self.layers for d in l.detections}),
+            "decompile_failures": self.decompile_failures(),
             "final_layers": [l.index for l in self.layers if l.final] or [l.index for l in self.leaves()],
             "pyarmor": self.pyarmor,
             "recovered_strings": self._recovered_strings(),
@@ -882,6 +901,8 @@ class Engine:
                 d = l["decompile"]
                 out.append(f"{'':28}pylingual: " + (f"ok, equivalence {d.get('success_rate', 0):.0%}" if d.get("ok")
                                                     else f"failed: {_last_line(d.get('error'))[:160]}"))
+        for f in report.get("decompile_failures") or []:
+            out.append(f"DECOMPILATION FAILED (layer {f['layer']}): {f['reason']}")
         if report["pyarmor"]:
             out += ["", f"PyArmor: {report['pyarmor']}"]
         rs = report.get("recovered_strings") or {}
